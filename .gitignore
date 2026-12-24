@@ -7,4 +7,6 @@ signer/keys/
 .DS_Store
 Thumbs.db
 node_modules/
+ui/node_modules/
+ui/.next/
 *.log
