@@ -1,0 +1,10 @@
+# Never commit private Ed25519 signing keys!
+signer/keys/
+
+# Environment & OS files
+.env
+.env.*
+.DS_Store
+Thumbs.db
+node_modules/
+*.log

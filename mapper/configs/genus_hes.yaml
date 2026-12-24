@@ -1,0 +1,19 @@
+# Client Field-Map Config: Genus-style HES Export -> IES MeterData v0.6
+client_name: Demo DISCOM (Genus HES)
+discom_domain: discom.example
+issuer_did: did:web:ies-adapter.example
+issuer_name: IES Adapter Demo Platform
+issuer_license: SERC-AMISP-2026-DEMO
+interval_duration: PT15M
+
+columns:
+  meter_serial: METER_SR_NO
+  sdp_id: SDP_ID
+  timestamp: RTC
+  kwh_imp_block: KWH_IMP
+  kwh_exp_block: KWH_EXP
+  kwh_imp_cum: CUM_KWH_IMP
+  kwh_exp_cum: CUM_KWH_EXP
+  md_kw: MAX_DEMAND_KW
+  voltage: VOLTAGE
+  power_factor: POWER_FACTOR

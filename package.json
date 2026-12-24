@@ -1,0 +1,14 @@
+{
+  "name": "ies-adapter-demo",
+  "version": "0.1.0",
+  "description": "Level 1 IES Adapter Prototype: HES CSV -> MeterData v0.6 -> Semantic Validation -> Ed25519 MeterDataCredential + Interactive Verify Demo",
+  "main": "api/server.js",
+  "scripts": {
+    "start": "node api/server.js",
+    "generate": "node generator/generate_hes_csv.js",
+    "test": "node --test tests/e2e.test.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
