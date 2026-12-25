@@ -1,16 +1,58 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import Link from 'next/link';
 import TelemetryChart from './TelemetryChart';
 
 const SECTIONS = [
-  { id: 'ingest', num: '01', label: 'Ingest & YAML Map' },
-  { id: 'telemetry', num: '02', label: 'Telemetry & Events' },
-  { id: 'audit', num: '03', label: 'Quality & Theft Audit' },
-  { id: 'unlock', num: '04', label: 'Value Unlock (P2/P3)' },
-  { id: 'exchange', num: '05', label: 'IES DPDP Exchange' },
-  { id: 'verify', num: '06', label: 'Verify & Certificate' }
+  {
+    id: 'ingest',
+    num: '01',
+    label: 'Ingest & YAML Map',
+    explainer: 'Start with any raw DISCOM smart-meter CSV. Map its messy columns to the official India Energy Stack (IES) MeterData v0.6 standard using a simple YAML config — or click Auto-Detect YAML for unknown formats.'
+  },
+  {
+    id: 'telemetry',
+    num: '02',
+    label: 'Telemetry & Events',
+    explainer: 'Inspect the standardized 15-minute load survey (Grid Import vs. Rooftop Solar Export) and IS 15959 meter events. Drag across the Highcharts plot to zoom into any time window.'
+  },
+  {
+    id: 'audit',
+    num: '03',
+    label: 'Quality & Theft Audit',
+    explainer: 'Before data hits billing or DSM settlement, the adapter scores every meter (0–100) and flags missing blocks, frozen readings, cumulative rollbacks, and physical tamper events with estimated ₹ revenue at risk.'
+  },
+  {
+    id: 'unlock',
+    num: '04',
+    label: 'Value Unlock (P2/P3)',
+    explainer: 'See how one verified IES data pipe unlocks downstream products: interactive rooftop solar sizing, instant green-loan underwriting for NBFCs, and behind-the-meter solar visibility for demand forecasting.'
+  },
+  {
+    id: 'exchange',
+    num: '05',
+    label: 'IES DPDP Exchange',
+    explainer: 'Simulate a live MeterDataRequest v0.6 from a regulator, lender, or forecaster. The adapter enforces DPDP Act data minimization — releasing only the consented profile slice as a freshly signed credential.'
+  },
+  {
+    id: 'verify',
+    num: '06',
+    label: 'Verify & Certificate',
+    explainer: 'Independently verify the Ed25519 cryptographic signature against the issuer did:web key. Try simulating a tiny +0.001 kWh tamper to watch instant fraud detection, or export a printable Conformance Certificate.'
+  }
 ];
+
+const OBIS_HINTS = {
+  kwh_imp_block: '1.0.1.29.0.255 (Import kWh / 15m)',
+  kwh_exp_block: '1.0.2.29.0.255 (Solar Export / 15m)',
+  kwh_imp_cum: '1.0.1.8.0.255 (Cumulative Import)',
+  kwh_exp_cum: '1.0.2.8.0.255 (Cumulative Export)',
+  md_kw: '1.0.1.6.0.255 (Max Demand kW)',
+  meter_serial: 'did:web Asset Identifier',
+  sdp_id: 'Service Delivery Point DID',
+  timestamp: 'ISO-8601 IST Block Start'
+};
 
 const REQUESTER_PRESETS = {
   GREEN_LENDER: {
@@ -44,7 +86,39 @@ const btnEmerald = `${btnBase} border-emerald-grid bg-emerald-grid text-white ho
 const btnDanger = `${btnBase} border-crimson bg-crimson text-white hover:bg-[#961b12]`;
 const inputCls = 'rounded-[5px] border border-line-strong bg-paper px-2.5 py-1.5 text-[13px] text-ink focus:outline-2 focus:outline-ink';
 const editorCls =
-  'w-full min-h-[240px] resize-y rounded-[5px] border border-[#292524] bg-code-bg px-3.5 py-3 font-mono text-xs leading-relaxed text-code-fg focus:outline-2 focus:outline-ink';
+  'w-full min-h-[220px] resize-y rounded-[5px] border border-[#292524] bg-code-bg px-3.5 py-3 font-mono text-xs leading-relaxed text-code-fg focus:outline-2 focus:outline-ink';
+
+function parsePreviewRows(csvText) {
+  const lines = (csvText || '').trim().split('\n').filter(Boolean);
+  if (lines.length < 2) return { headers: [], rows: [] };
+  const headers = lines[0].split(',').map((h) => h.trim());
+  const rows = lines.slice(1, 7).map((l) => l.split(',').map((v) => v.trim()));
+  return { headers, rows };
+}
+
+function parseYamlColumns(yamlText) {
+  const cols = [];
+  let inCols = false;
+  for (const raw of (yamlText || '').split('\n')) {
+    const line = raw.replace(/#.*$/, '');
+    if (!line.trim()) continue;
+    if (/^columns\s*:/.test(line)) {
+      inCols = true;
+      continue;
+    }
+    if (inCols) {
+      if (!/^\s+/.test(line)) {
+        inCols = false;
+        continue;
+      }
+      const idx = line.indexOf(':');
+      if (idx > 0) {
+        cols.push({ iesField: line.slice(0, idx).trim(), csvColumn: line.slice(idx + 1).trim() });
+      }
+    }
+  }
+  return cols;
+}
 
 export default function AdapterConsole() {
   const [activeSection, setActiveSection] = useState('ingest');
@@ -54,22 +128,27 @@ export default function AdapterConsole() {
   const [meters, setMeters] = useState(2);
   const [days, setDays] = useState(2);
 
+  const [csvViewMode, setCsvViewMode] = useState('table'); // 'table' | 'raw'
+  const [yamlViewMode, setYamlViewMode] = useState('visual'); // 'visual' | 'raw'
   const [csvText, setCsvText] = useState('');
   const [eventCsv, setEventCsv] = useState('');
   const [genSummary, setGenSummary] = useState('');
   const [yamlText, setYamlText] = useState('');
-  const [autoMapInfo, setAutoMapInfo] = useState('');
+  const [autoMapData, setAutoMapData] = useState(null);
 
   const [busy, setBusy] = useState(false);
   const [conversion, setConversion] = useState(null);
   const [vcText, setVcText] = useState('');
   const [authenticVc, setAuthenticVc] = useState(null);
-  const [tampered, setTampered] = useState(false);
+  const [tamperDiff, setTamperDiff] = useState(null);
   const [verification, setVerification] = useState(null);
+
+  // Interactive Solar & Tariff Simulator controls (Stage 04)
+  const [tariffRate, setTariffRate] = useState(8.0);
+  const [customSolarKw, setCustomSolarKw] = useState(null);
 
   const [presetKey, setPresetKey] = useState('GREEN_LENDER');
   const [exchangeData, setExchangeData] = useState(null);
-
   const [didDoc, setDidDoc] = useState(null);
   const [toast, setToast] = useState('');
 
@@ -96,15 +175,16 @@ export default function AdapterConsole() {
 
   async function handleGenerate(style = hesStyle, m = meters, d = days, cfgList = configs) {
     setHesStyle(style);
-    if (style === 'unknown_legacy') {
-      setAutoMapInfo('Unknown DISCOM columns detected — click "Auto-Detect YAML" to infer mapping.');
-    } else {
+    setMeters(Number(m));
+    setDays(Number(d));
+    setAutoMapData(null);
+
+    if (style !== 'unknown_legacy') {
       const matchId = style === 'intellismart' ? 'intellismart' : 'genus_hes';
       const found = cfgList.find((c) => c.id === matchId);
       if (found) {
         setSelectedConfigId(found.id);
         setYamlText(found.yaml);
-        setAutoMapInfo('');
       }
     }
 
@@ -120,6 +200,23 @@ export default function AdapterConsole() {
     return data;
   }
 
+  async function loadScenario(kind) {
+    if (kind === 'genus') {
+      await handleGenerate('genus', 2, 2, configs);
+      notify('Loaded Scenario A: Genus DISCOM HES');
+    } else if (kind === 'unknown') {
+      const gen = await handleGenerate('unknown_legacy', 2, 2, configs);
+      await handleAutoMap(gen.intervalCsv);
+      notify('Loaded Scenario B: Unknown Legacy DISCOM + Auto-Mapped!');
+    } else if (kind === 'fleet') {
+      const gen = await handleGenerate('intellismart', 4, 3, configs);
+      const found = configs.find((c) => c.id === 'intellismart');
+      await handleConvert(gen.intervalCsv, gen.eventCsv, found ? found.yaml : yamlText);
+      setActiveSection('telemetry');
+      notify('Loaded Scenario C: 4-Meter Solar Prosumer Fleet');
+    }
+  }
+
   function handleCsvFile(e) {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -128,9 +225,10 @@ export default function AdapterConsole() {
       const text = String(reader.result || '');
       setCsvText(text);
       setEventCsv('');
+      setAutoMapData(null);
       const count = Math.max(0, text.trim().split('\n').length - 1);
       setGenSummary(`Uploaded ${file.name} (${count} rows)`);
-      notify(`Loaded ${file.name}`);
+      notify(`Loaded ${file.name} — click Auto-Detect YAML if columns are custom`);
     };
     reader.readAsText(file);
   }
@@ -145,9 +243,8 @@ export default function AdapterConsole() {
     const data = await res.json();
     if (data.error) return notify(data.error);
     setYamlText(data.yaml);
-    const preview = data.mappings.slice(0, 4).map((m) => `${m.csvColumn}→${m.iesField} (${m.confidence}%)`).join(' · ');
-    setAutoMapInfo(`Auto-mapped ${data.mappings.length} fields (${data.avgConfidence}% avg confidence): ${preview}`);
-    notify(`Auto-mapped ${data.mappings.length} columns (${data.avgConfidence}% confidence)`);
+    setAutoMapData(data);
+    notify(`Auto-mapped ${data.mappings.length} columns (${data.avgConfidence}% avg confidence)`);
     return data.yaml;
   }
 
@@ -165,9 +262,10 @@ export default function AdapterConsole() {
         return;
       }
       setConversion(data);
+      setCustomSolarKw(data.analysis?.valueUnlock?.solarSizing?.recommendedSolarKw || 3);
       if (data.credential) {
         setAuthenticVc(data.credential);
-        setTampered(false);
+        setTamperDiff(null);
         setVcText(JSON.stringify(data.credential, null, 2));
         await handleVerify(data.credential);
         notify('Converted, validated against OBIS registry, and signed');
@@ -216,11 +314,13 @@ export default function AdapterConsole() {
       const vc = JSON.parse(vcText);
       const iv = vc.credentialSubject.meterData.find((p) => p.profileType === 'INTERVAL');
       if (iv?.intervals?.[0]) {
-        iv.intervals[0].payloads[0] = Number((iv.intervals[0].payloads[0] + 0.001).toFixed(3));
+        const before = Number(iv.intervals[0].payloads[0]);
+        const after = Number((before + 0.001).toFixed(3));
+        iv.intervals[0].payloads[0] = after;
         setVcText(JSON.stringify(vc, null, 2));
-        setTampered(true);
+        setTamperDiff({ meter: iv.meterRefs?.[0]?.value?.split(':').pop() || 'Meter', before, after });
         await handleVerify(vc);
-        notify('Tampered 1 reading (+0.001 kWh) — signature check failed');
+        notify('Tampered 1 reading (+0.001 kWh) — signature invalidated');
       }
     } catch {
       notify('Convert and sign a credential first.');
@@ -230,7 +330,7 @@ export default function AdapterConsole() {
   async function handleRestore() {
     if (!authenticVc) return;
     setVcText(JSON.stringify(authenticVc, null, 2));
-    setTampered(false);
+    setTamperDiff(null);
     await handleVerify(authenticVc);
     notify('Restored authentic signed credential');
   }
@@ -290,6 +390,12 @@ export default function AdapterConsole() {
     win.document.close();
   }
 
+  const csvPreview = useMemo(() => parsePreviewRows(csvText), [csvText]);
+  const yamlMappings = useMemo(() => {
+    if (autoMapData?.mappings?.length) return autoMapData.mappings;
+    return parseYamlColumns(yamlText).map((c) => ({ ...c, confidence: 100 }));
+  }, [autoMapData, yamlText]);
+
   const allEvents = (conversion?.meterData || [])
     .filter((p) => p.profileType === 'EVENT')
     .flatMap((ep) => {
@@ -297,22 +403,38 @@ export default function AdapterConsole() {
       return (ep.events || []).map((ev) => ({ meter, ...ev }));
     });
 
-  const activeMeta = SECTIONS.find((s) => s.id === activeSection);
+  // Live interactive solar simulation derived from sliders
+  const simSolar = useMemo(() => {
+    const base = conversion?.analysis?.valueUnlock?.solarSizing;
+    if (!base) return null;
+    const kw = customSolarKw ?? base.recommendedSolarKw;
+    const monthlyBill = Math.round(base.avgDailyKwh * 30 * tariffRate);
+    const monthlySavings = Math.round(kw * 4 * 30 * tariffRate * 0.85);
+    const systemCost = kw * 55000;
+    const payback = monthlySavings > 0 ? (systemCost / (monthlySavings * 12)).toFixed(1) : '—';
+    const loan85 = Math.round(systemCost * 0.85);
+    return { kw, monthlyBill, monthlySavings, systemCost, payback, loan85 };
+  }, [conversion, customSolarKw, tariffRate]);
+
+  const activeIdx = SECTIONS.findIndex((s) => s.id === activeSection);
+  const activeMeta = SECTIONS[activeIdx];
+  const prevSec = activeIdx > 0 ? SECTIONS[activeIdx - 1] : null;
+  const nextSec = activeIdx < SECTIONS.length - 1 ? SECTIONS[activeIdx + 1] : null;
 
   return (
-    <div className="grid min-h-screen grid-cols-1 lg:grid-cols-[256px_1fr]">
+    <div className="grid min-h-screen grid-cols-1 lg:grid-cols-[260px_1fr]">
       {/* Left Command Rail */}
       <aside className="flex flex-col gap-5 border-b border-line bg-rail px-4 py-5 lg:sticky lg:top-0 lg:h-screen lg:overflow-y-auto lg:border-r lg:border-b-0">
         <div className="border-b border-line pb-4">
           <div className="font-mono text-[10.5px] font-semibold tracking-[0.08em] uppercase text-copper">PowerTurn · IES v0.6</div>
           <div className="mt-0.5 text-[17px] font-bold tracking-tight text-ink">Adapter Console</div>
           <p className="mt-1 text-xs leading-snug text-ink-muted">
-            Zero-code DISCOM onboarding, OBIS validation, Ed25519 credentials &amp; DPDP exchange.
+            Interactive walkthrough: raw smart-meter CSV → verified India Energy Stack data.
           </p>
         </div>
 
         <div>
-          <div className="mb-2 pl-2 font-mono text-[10px] tracking-[0.08em] uppercase text-ink-muted">Pipeline Stages</div>
+          <div className="mb-2 pl-2 font-mono text-[10px] tracking-[0.08em] uppercase text-ink-muted">Guided Stages</div>
           <nav className="flex flex-col gap-0.5">
             {SECTIONS.map((sec) => {
               let dotCls = 'bg-line-strong';
@@ -345,19 +467,22 @@ export default function AdapterConsole() {
           </nav>
         </div>
 
-        <div className="mt-auto flex flex-col gap-2 border-t border-line pt-3.5">
+        <div className="mt-auto flex flex-col gap-2 border-t border-line pt-3.5 pb-12 lg:pb-10">
           <button className={btnPrimary} onClick={handleRunFullPipeline} disabled={busy}>
-            {busy ? 'Running Pipeline...' : 'Run Full Pipeline'}
+            {busy ? 'Running Pipeline...' : 'Run Full Pipeline →'}
           </button>
-          <button className={btnDefault} onClick={openDidModal}>Inspect did.json</button>
+          <Link href="/about" className={`${btnDefault} no-underline`}>
+            About &amp; Flow Map
+          </Link>
+          <button className={btnDefault} onClick={openDidModal}>Inspect Issuer did.json</button>
         </div>
       </aside>
 
       {/* Main Engineering Workspace */}
-      <main className="w-full max-w-[1120px] px-4 py-5 pb-14 lg:px-9 lg:py-7">
-        <header className="mb-5 flex flex-wrap items-end justify-between gap-4 border-b border-line pb-4">
+      <main className="mx-auto w-full max-w-[1280px] px-4 py-5 pb-14 lg:px-10 lg:py-7">
+        <header className="mb-4 flex flex-wrap items-end justify-between gap-4 border-b border-line pb-4">
           <div>
-            <div className="font-mono text-[11px] tracking-[0.06em] uppercase text-ink-muted">India Energy Stack · Reference Adapter</div>
+            <div className="font-mono text-[11px] tracking-[0.06em] uppercase text-ink-muted">India Energy Stack · Interactive Reference Adapter</div>
             <h1 className="mt-1 text-[22px] font-bold tracking-tight text-ink">
               {activeMeta?.num} — {activeMeta?.label}
             </h1>
@@ -369,32 +494,38 @@ export default function AdapterConsole() {
           </div>
         </header>
 
+        {/* Plain-English Stage Explainer */}
+        <div className="mb-5 rounded-[6px] border border-line bg-paper px-4 py-3 text-[13px] text-ink-secondary">
+          <span className="mr-2 font-mono text-[11px] font-bold uppercase text-copper">What&apos;s happening:</span>
+          {activeMeta?.explainer}
+        </div>
+
         {/* Live Telemetry Metric Strip */}
         {conversion && (
           <div className="mb-5 grid grid-cols-2 overflow-hidden rounded-lg border border-line bg-paper tabular-nums md:grid-cols-5">
-            <div className="border-r border-b border-line px-4 py-3.5 md:border-b-0">
+            <div className="border-r border-b border-line px-4 py-3 md:border-b-0">
               <div className="font-mono text-[10px] tracking-[0.06em] uppercase text-ink-muted">Schema Status</div>
-              <div className={`mt-1 text-xl font-bold tracking-tight ${conversion.validation.valid ? 'text-emerald-grid' : 'text-crimson'}`}>
+              <div className={`mt-0.5 text-lg font-bold tracking-tight ${conversion.validation.valid ? 'text-emerald-grid' : 'text-crimson'}`}>
                 {conversion.validation.valid ? 'VALID v0.6' : 'INVALID'}
               </div>
             </div>
-            <div className="border-b border-line px-4 py-3.5 md:border-r md:border-b-0">
+            <div className="border-b border-line px-4 py-3 md:border-r md:border-b-0">
               <div className="font-mono text-[10px] tracking-[0.06em] uppercase text-ink-muted">OBIS Codes</div>
-              <div className="mt-1 text-xl font-bold tracking-tight text-ink">{conversion.validation.stats.obisRegistryCount}</div>
+              <div className="mt-0.5 text-lg font-bold tracking-tight text-ink">{conversion.validation.stats.obisRegistryCount}</div>
             </div>
-            <div className="border-r border-b border-line px-4 py-3.5 md:border-b-0">
+            <div className="border-r border-b border-line px-4 py-3 md:border-b-0">
               <div className="font-mono text-[10px] tracking-[0.06em] uppercase text-ink-muted">15-Min Blocks</div>
-              <div className="mt-1 text-xl font-bold tracking-tight text-ink">{conversion.validation.stats.totalIntervals}</div>
+              <div className="mt-0.5 text-lg font-bold tracking-tight text-ink">{conversion.validation.stats.totalIntervals}</div>
             </div>
-            <div className="border-b border-line px-4 py-3.5 md:border-r md:border-b-0">
+            <div className="border-b border-line px-4 py-3 md:border-r md:border-b-0">
               <div className="font-mono text-[10px] tracking-[0.06em] uppercase text-ink-muted">Quality Score</div>
-              <div className={`mt-1 text-xl font-bold tracking-tight ${conversion.analysis.audit.avgQualityScore >= 80 ? 'text-emerald-grid' : 'text-copper'}`}>
+              <div className={`mt-0.5 text-lg font-bold tracking-tight ${conversion.analysis.audit.avgQualityScore >= 80 ? 'text-emerald-grid' : 'text-copper'}`}>
                 {conversion.analysis.audit.avgQualityScore}/100
               </div>
             </div>
-            <div className="col-span-2 px-4 py-3.5 md:col-span-1">
+            <div className="col-span-2 px-4 py-3 md:col-span-1">
               <div className="font-mono text-[10px] tracking-[0.06em] uppercase text-ink-muted">Signature Proof</div>
-              <div className={`mt-1 text-xl font-bold tracking-tight ${verification?.verified ? 'text-emerald-grid' : 'text-crimson'}`}>
+              <div className={`mt-0.5 text-lg font-bold tracking-tight ${verification?.verified ? 'text-emerald-grid' : 'text-crimson'}`}>
                 {verification?.verified ? 'VERIFIED' : 'TAMPERED'}
               </div>
             </div>
@@ -403,73 +534,146 @@ export default function AdapterConsole() {
 
         {/* 01. Ingest & YAML Map */}
         {activeSection === 'ingest' && (
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-            <section className="rounded-lg border border-line bg-paper">
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-4.5 py-3.5">
-                <div>
-                  <div className="text-sm font-bold text-ink">Raw Smart-Meter HES Export (CSV)</div>
-                  <div className="mt-0.5 text-xs text-ink-muted">Simulate Genus, IntelliSmart, or an unknown legacy DISCOM CSV</div>
-                </div>
-                <label className={btnDefault}>
-                  Upload CSV
-                  <input type="file" accept=".csv,text/csv" className="hidden" onChange={handleCsvFile} />
-                </label>
-              </div>
-              <div className="p-4.5">
-                <div className="mb-3 flex flex-wrap items-center gap-2.5">
-                  <select className={inputCls} value={hesStyle} onChange={(e) => handleGenerate(e.target.value, meters, days)}>
-                    <option value="genus">Genus HES Format</option>
-                    <option value="intellismart">IntelliSmart HES Format</option>
-                    <option value="unknown_legacy">Unknown Legacy DISCOM (Auto-Map)</option>
-                  </select>
-                  <label className="inline-flex items-center gap-1.5 text-xs text-ink-secondary">
-                    Meters
-                    <input type="number" min={1} max={10} value={meters} onChange={(e) => setMeters(Number(e.target.value))} className={`${inputCls} w-14`} />
-                  </label>
-                  <label className="inline-flex items-center gap-1.5 text-xs text-ink-secondary">
-                    Days
-                    <input type="number" min={1} max={7} value={days} onChange={(e) => setDays(Number(e.target.value))} className={`${inputCls} w-14`} />
-                  </label>
-                  <button className={btnDefault} onClick={() => handleGenerate(hesStyle, meters, days)}>Regenerate</button>
-                </div>
-                <textarea className={editorCls} spellCheck={false} value={csvText} onChange={(e) => setCsvText(e.target.value)} />
-                <div className="mt-2 text-xs text-ink-muted tabular-nums">{genSummary}</div>
-              </div>
-            </section>
+          <div className="space-y-4">
+            {/* Quick Interactive Demo Scenarios */}
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-paper px-4 py-3">
+              <span className="mr-1 font-mono text-[11px] font-bold uppercase text-ink-muted">Try a Demo Scenario:</span>
+              <button className={btnDefault} onClick={() => loadScenario('genus')}>A · Genus DISCOM</button>
+              <button className={btnDefault} onClick={() => loadScenario('unknown')}>B · Unknown Legacy DISCOM (Auto-Map)</button>
+              <button className={btnDefault} onClick={() => loadScenario('fleet')}>C · 4-Meter Solar Fleet (Instant Chart)</button>
+            </div>
 
-            <section className="rounded-lg border border-line bg-paper">
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-4.5 py-3.5">
-                <div>
-                  <div className="text-sm font-bold text-ink">Client YAML Field-Map Config</div>
-                  <div className="mt-0.5 text-xs text-ink-muted">Swap YAML per DISCOM — zero code changes required</div>
-                </div>
-                <div className="flex gap-2">
-                  <select
-                    className={inputCls}
-                    value={selectedConfigId}
-                    onChange={(e) => {
-                      const id = e.target.value;
-                      setSelectedConfigId(id);
-                      const found = configs.find((c) => c.id === id);
-                      if (found) setYamlText(found.yaml);
-                    }}
-                  >
-                    {configs.map((c) => (
-                      <option key={c.id} value={c.id}>{c.filename}</option>
-                    ))}
-                  </select>
-                  <button className={btnPrimary} onClick={() => handleAutoMap()}>Auto-Detect YAML</button>
-                </div>
-              </div>
-              <div className="p-4.5">
-                <textarea className={`${editorCls} min-h-[282px]`} spellCheck={false} value={yamlText} onChange={(e) => setYamlText(e.target.value)} />
-                {autoMapInfo && (
-                  <div className="mt-2.5 rounded-[5px] border border-copper-line bg-copper-bg px-3.5 py-2.5 text-[13px] text-[#7c3d06]">
-                    {autoMapInfo}
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+              <section className="rounded-lg border border-line bg-paper">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3">
+                  <div>
+                    <div className="text-sm font-bold text-ink">1A. Raw Smart-Meter CSV</div>
+                    <div className="text-xs text-ink-muted">How a DISCOM / AMISP exports meter data today</div>
                   </div>
-                )}
-              </div>
-            </section>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      onClick={() => setCsvViewMode(csvViewMode === 'table' ? 'raw' : 'table')}
+                      className="cursor-pointer rounded border border-line-strong px-2 py-1 font-mono text-[11px] text-ink-secondary hover:border-ink"
+                    >
+                      {csvViewMode === 'table' ? 'Raw CSV' : 'Table View'}
+                    </button>
+                    <label className={btnDefault}>
+                      Upload CSV
+                      <input type="file" accept=".csv,text/csv" className="hidden" onChange={handleCsvFile} />
+                    </label>
+                  </div>
+                </div>
+                <div className="p-4">
+                  <div className="mb-3 flex flex-wrap items-center gap-2">
+                    <select className={inputCls} value={hesStyle} onChange={(e) => handleGenerate(e.target.value, meters, days)}>
+                      <option value="genus">Genus HES Format</option>
+                      <option value="intellismart">IntelliSmart HES Format</option>
+                      <option value="unknown_legacy">Unknown Legacy DISCOM</option>
+                    </select>
+                    <label className="inline-flex items-center gap-1 text-xs text-ink-secondary">
+                      Meters <input type="number" min={1} max={10} value={meters} onChange={(e) => setMeters(Number(e.target.value))} className={`${inputCls} w-14`} />
+                    </label>
+                    <label className="inline-flex items-center gap-1 text-xs text-ink-secondary">
+                      Days <input type="number" min={1} max={7} value={days} onChange={(e) => setDays(Number(e.target.value))} className={`${inputCls} w-14`} />
+                    </label>
+                    <button className={btnDefault} onClick={() => handleGenerate(hesStyle, meters, days)}>Regenerate</button>
+                  </div>
+
+                  {csvViewMode === 'table' && csvPreview.headers.length > 0 ? (
+                    <div className="overflow-x-auto rounded border border-line">
+                      <table className="w-full border-collapse font-mono text-[11px] tabular-nums">
+                        <thead>
+                          <tr className="border-b border-line-strong bg-paper-subtle text-left text-ink-muted">
+                            {csvPreview.headers.slice(0, 5).map((h) => (
+                              <th key={h} className="whitespace-nowrap px-2.5 py-2">{h}</th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {csvPreview.rows.map((r, i) => (
+                            <tr key={i} className="border-b border-line last:border-b-0">
+                              {r.slice(0, 5).map((cell, j) => (
+                                <td key={j} className="whitespace-nowrap px-2.5 py-2 text-ink-secondary">{cell}</td>
+                              ))}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                      <div className="border-t border-line bg-paper-subtle px-2.5 py-1.5 text-[11px] text-ink-muted">
+                        Showing first 6 rows × 5 columns · Switch to <strong>Raw CSV</strong> to inspect all {csvPreview.headers.length} columns.
+                      </div>
+                    </div>
+                  ) : (
+                    <textarea className={editorCls} spellCheck={false} value={csvText} onChange={(e) => setCsvText(e.target.value)} />
+                  )}
+                  <div className="mt-2 text-xs text-ink-muted tabular-nums">{genSummary}</div>
+                </div>
+              </section>
+
+              <section className="rounded-lg border border-line bg-paper">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3">
+                  <div>
+                    <div className="text-sm font-bold text-ink">1B. Zero-Code Column Mapping</div>
+                    <div className="text-xs text-ink-muted">Translates vendor columns → canonical IES OBIS codes</div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      onClick={() => setYamlViewMode(yamlViewMode === 'visual' ? 'raw' : 'visual')}
+                      className="cursor-pointer rounded border border-line-strong px-2 py-1 font-mono text-[11px] text-ink-secondary hover:border-ink"
+                    >
+                      {yamlViewMode === 'visual' ? 'Edit YAML' : 'Visual Map'}
+                    </button>
+                    <button
+                      className={hesStyle === 'unknown_legacy' && !autoMapData ? btnPrimary : btnDefault}
+                      onClick={() => handleAutoMap()}
+                    >
+                      Auto-Detect YAML
+                    </button>
+                  </div>
+                </div>
+                <div className="p-4">
+                  {yamlViewMode === 'visual' ? (
+                    <div className="overflow-x-auto rounded border border-line">
+                      <table className="w-full border-collapse text-xs tabular-nums">
+                        <thead>
+                          <tr className="border-b border-line-strong bg-paper-subtle text-left font-mono text-[10px] uppercase text-ink-muted">
+                            <th className="px-2.5 py-1.5">CSV Column</th>
+                            <th className="px-2.5 py-1.5">IES Standard Field</th>
+                            <th className="px-2.5 py-1.5">Confidence</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {yamlMappings.slice(0, 8).map((m) => (
+                            <tr key={m.iesField} className="border-b border-line last:border-b-0">
+                              <td className="px-2.5 py-1.5 font-mono font-semibold text-ink">{m.csvColumn}</td>
+                              <td className="px-2.5 py-1.5 text-ink-secondary">
+                                <span className="font-mono">{m.iesField}</span>
+                                {OBIS_HINTS[m.iesField] && (
+                                  <div className="text-[10.5px] text-ink-muted">{OBIS_HINTS[m.iesField]}</div>
+                                )}
+                              </td>
+                              <td className="px-2.5 py-1.5">
+                                <span className="inline-block rounded-[3px] border border-emerald-line bg-emerald-bg px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-emerald-grid">
+                                  {m.confidence}%
+                                </span>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <textarea className={`${editorCls} min-h-[260px]`} spellCheck={false} value={yamlText} onChange={(e) => setYamlText(e.target.value)} />
+                  )}
+
+                  {hesStyle === 'unknown_legacy' && !autoMapData && (
+                    <div className="mt-2.5 rounded-[5px] border border-copper-line bg-copper-bg px-3 py-2 text-xs text-[#7c3d06]">
+                      Unknown columns loaded — click <strong>Auto-Detect YAML</strong> above to map them automatically.
+                    </div>
+                  )}
+                </div>
+              </section>
+            </div>
           </div>
         )}
 
@@ -478,7 +682,7 @@ export default function AdapterConsole() {
           <section className="rounded-lg border border-line bg-paper">
             <div className="border-b border-line px-4.5 py-3.5">
               <div className="text-sm font-bold text-ink">Validated MeterData v0.6 Telemetry &amp; IS 15959 Events</div>
-              <div className="mt-0.5 text-xs text-ink-muted">Interactive Highcharts load survey and canonical diagnostic events</div>
+              <div className="mt-0.5 text-xs text-ink-muted">Switch views (Import vs Solar, Net Duck Curve, Daily Peaks) or drag on the chart to zoom</div>
             </div>
             <div className="p-4.5">
               <TelemetryChart profiles={conversion?.meterData} />
@@ -537,7 +741,7 @@ export default function AdapterConsole() {
             <div className="p-4.5">
               {!conversion ? (
                 <div className="rounded border border-dashed border-line-strong bg-paper-subtle px-5 py-10 text-center text-ink-muted">
-                  Run conversion first to audit meter quality and revenue at risk.
+                  Click <strong>Convert, Validate &amp; Sign</strong> first to audit meter quality and revenue at risk.
                 </div>
               ) : (
                 <>
@@ -551,7 +755,7 @@ export default function AdapterConsole() {
                       <thead>
                         <tr className="border-b border-line-strong bg-paper-subtle text-left font-mono text-[10.5px] tracking-wider uppercase text-ink-muted">
                           <th className="px-2.5 py-2">Meter ID</th>
-                          <th className="px-2.5 py-2">Score</th>
+                          <th className="px-2.5 py-2">Quality Score</th>
                           <th className="px-2.5 py-2">Import (kWh)</th>
                           <th className="px-2.5 py-2">Peak (kW)</th>
                           <th className="px-2.5 py-2">Est. Risk (₹/mo)</th>
@@ -562,7 +766,17 @@ export default function AdapterConsole() {
                         {conversion.analysis.audit.meters.map((m) => (
                           <tr key={m.meterId} className="border-b border-line last:border-b-0">
                             <td className="px-2.5 py-2 font-mono text-ink-secondary">{m.meterId}</td>
-                            <td className="px-2.5 py-2 font-bold text-ink">{m.qualityScore}/100</td>
+                            <td className="px-2.5 py-2">
+                              <div className="flex items-center gap-2">
+                                <div className="h-2 w-16 overflow-hidden rounded-full bg-rail">
+                                  <div
+                                    className={`h-full ${m.qualityScore >= 80 ? 'bg-emerald-grid' : m.qualityScore >= 60 ? 'bg-copper' : 'bg-crimson'}`}
+                                    style={{ width: `${m.qualityScore}%` }}
+                                  />
+                                </div>
+                                <strong className="text-ink">{m.qualityScore}</strong>
+                              </div>
+                            </td>
                             <td className="px-2.5 py-2 text-ink-secondary">{m.importKwh}</td>
                             <td className="px-2.5 py-2 text-ink-secondary">{m.peakKw}</td>
                             <td className="px-2.5 py-2 text-ink-secondary">₹{m.revenueAtRiskInr.toLocaleString('en-IN')}</td>
@@ -571,6 +785,7 @@ export default function AdapterConsole() {
                                 m.flags.map((f, i) => (
                                   <span
                                     key={i}
+                                    title={f.detail}
                                     className={`mr-1 inline-block rounded-[3px] border px-1.5 py-0.5 font-mono text-[10.5px] font-semibold ${
                                       f.severity === 'HIGH'
                                         ? 'border-crimson-line bg-crimson-bg text-crimson'
@@ -597,57 +812,91 @@ export default function AdapterConsole() {
           </section>
         )}
 
-        {/* 04. Value Unlock (Phase 2 & 3) */}
+        {/* 04. Value Unlock (Interactive Solar & Loan Simulator) */}
         {activeSection === 'unlock' && (
           <section className="rounded-lg border border-line bg-paper">
             <div className="border-b border-line px-4.5 py-3.5">
-              <div className="text-sm font-bold text-ink">Downstream Value Unlock (Phase 2 &amp; Phase 3 Flywheel)</div>
-              <div className="mt-0.5 text-xs text-ink-muted">Computed directly from the verified IES MeterData v0.6 payload</div>
+              <div className="text-sm font-bold text-ink">Downstream Value Unlock — Interactive Simulator</div>
+              <div className="mt-0.5 text-xs text-ink-muted">Adjust state tariff or rooftop solar size to see real-time ROI, loan eligibility &amp; feeder forecast impact</div>
             </div>
             <div className="p-4.5">
-              {!conversion ? (
+              {!conversion || !simSolar ? (
                 <div className="rounded border border-dashed border-line-strong bg-paper-subtle px-5 py-10 text-center text-ink-muted">
-                  Run conversion first to compute live Solar Sizing, Green Loan Grade, and Forecast Readiness.
+                  Run conversion first to unlock interactive Solar Sizing, Green Loan Underwriting, and Forecast Readiness.
                 </div>
               ) : (
-                <div className="grid grid-cols-1 gap-4 tabular-nums md:grid-cols-3">
-                  <div className="rounded-[5px] border border-line border-t-[3px] border-t-copper bg-paper p-4.5">
-                    <div className="font-mono text-[10.5px] tracking-wider uppercase text-ink-muted">Phase 2C · Solar Sizing Engine</div>
-                    <div className="my-2 text-[21px] font-bold tracking-tight text-ink">
-                      {conversion.analysis.valueUnlock.solarSizing.recommendedSolarKw} kW Rooftop
-                    </div>
-                    <ul className="list-disc space-y-1 pl-4 text-[12.5px] text-ink-secondary">
-                      <li>Avg usage: <strong>{conversion.analysis.valueUnlock.solarSizing.avgDailyKwh} kWh/day</strong></li>
-                      <li>Est. monthly bill: <strong>₹{conversion.analysis.valueUnlock.solarSizing.estMonthlyBillInr.toLocaleString('en-IN')}</strong></li>
-                      <li>Est. savings: <strong>₹{conversion.analysis.valueUnlock.solarSizing.estMonthlySavingsInr.toLocaleString('en-IN')}/mo</strong></li>
-                      <li>Simple payback: <strong>~{conversion.analysis.valueUnlock.solarSizing.paybackYears} years</strong></li>
-                    </ul>
+                <>
+                  {/* Interactive What-If Sliders */}
+                  <div className="mb-5 grid grid-cols-1 gap-4 rounded-[6px] border border-line bg-paper-subtle p-4 sm:grid-cols-2 tabular-nums">
+                    <label className="block">
+                      <div className="mb-1 flex justify-between text-xs font-semibold text-ink">
+                        <span>DISCOM Electricity Tariff</span>
+                        <span className="font-mono text-copper">₹{tariffRate.toFixed(1)} / kWh</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="4"
+                        max="14"
+                        step="0.5"
+                        value={tariffRate}
+                        onChange={(e) => setTariffRate(Number(e.target.value))}
+                        className="w-full accent-ink cursor-pointer"
+                      />
+                    </label>
+                    <label className="block">
+                      <div className="mb-1 flex justify-between text-xs font-semibold text-ink">
+                        <span>Rooftop Solar Capacity</span>
+                        <span className="font-mono text-emerald-grid">{simSolar.kw} kW</span>
+                      </div>
+                      <input
+                        type="range"
+                        min="1"
+                        max="15"
+                        step="0.5"
+                        value={simSolar.kw}
+                        onChange={(e) => setCustomSolarKw(Number(e.target.value))}
+                        className="w-full accent-emerald-grid cursor-pointer"
+                      />
+                    </label>
                   </div>
 
-                  <div className="rounded-[5px] border border-line border-t-[3px] border-t-emerald-grid bg-paper p-4.5">
-                    <div className="font-mono text-[10.5px] tracking-wider uppercase text-ink-muted">Phase 2B · Green Loan Underwriting</div>
-                    <div className="my-2 text-[21px] font-bold tracking-tight text-ink">
-                      {conversion.analysis.valueUnlock.greenFinance.underwritingGrade}
+                  <div className="grid grid-cols-1 gap-4 tabular-nums md:grid-cols-3">
+                    <div className="rounded-[5px] border border-line border-t-[3px] border-t-copper bg-paper p-4.5">
+                      <div className="font-mono text-[10.5px] tracking-wider uppercase text-ink-muted">Phase 2C · Solar Sizing Engine</div>
+                      <div className="my-2 text-[21px] font-bold tracking-tight text-ink">{simSolar.kw} kW Rooftop</div>
+                      <ul className="list-disc space-y-1 pl-4 text-[12.5px] text-ink-secondary">
+                        <li>Est. monthly bill: <strong>₹{simSolar.monthlyBill.toLocaleString('en-IN')}</strong></li>
+                        <li>Est. monthly savings: <strong className="text-emerald-grid">₹{simSolar.monthlySavings.toLocaleString('en-IN')}/mo</strong></li>
+                        <li>System cost: <strong>₹{simSolar.systemCost.toLocaleString('en-IN')}</strong></li>
+                        <li>Simple payback: <strong>~{simSolar.payback} years</strong></li>
+                      </ul>
                     </div>
-                    <ul className="list-disc space-y-1 pl-4 text-[12.5px] text-ink-secondary">
-                      <li>Eligible loan (85% LTV): <strong>₹{conversion.analysis.valueUnlock.greenFinance.eligibleLoanInr.toLocaleString('en-IN')}</strong></li>
-                      <li>Verified intervals: <strong>{conversion.analysis.valueUnlock.greenFinance.verifiedDataPoints}</strong></li>
-                      <li>Tamper status: <strong>{conversion.analysis.valueUnlock.greenFinance.tamperClean ? 'Clean' : 'Manual Review'}</strong></li>
-                    </ul>
-                  </div>
 
-                  <div className="rounded-[5px] border border-line border-t-[3px] border-t-ink bg-paper p-4.5">
-                    <div className="font-mono text-[10.5px] tracking-wider uppercase text-ink-muted">Phase 3E · Feeder Forecast &amp; DSM</div>
-                    <div className="my-2 text-[21px] font-bold tracking-tight text-ink">
-                      {conversion.analysis.valueUnlock.forecastReadiness.behindMeterSolarSharePct}% Solar Share
+                    <div className="rounded-[5px] border border-line border-t-[3px] border-t-emerald-grid bg-paper p-4.5">
+                      <div className="font-mono text-[10.5px] tracking-wider uppercase text-ink-muted">Phase 2B · Green Loan Underwriting</div>
+                      <div className="my-2 text-[21px] font-bold tracking-tight text-ink">
+                        {conversion.analysis.valueUnlock.greenFinance.underwritingGrade}
+                      </div>
+                      <ul className="list-disc space-y-1 pl-4 text-[12.5px] text-ink-secondary">
+                        <li>Eligible loan (85% LTV): <strong>₹{simSolar.loan85.toLocaleString('en-IN')}</strong></li>
+                        <li>Verified intervals: <strong>{conversion.analysis.valueUnlock.greenFinance.verifiedDataPoints}</strong></li>
+                        <li>Tamper status: <strong>{conversion.analysis.valueUnlock.greenFinance.tamperClean ? 'Clean' : 'Manual Review'}</strong></li>
+                      </ul>
                     </div>
-                    <ul className="list-disc space-y-1 pl-4 text-[12.5px] text-ink-secondary">
-                      <li>Grid import: <strong>{conversion.analysis.valueUnlock.forecastReadiness.netImportKwh} kWh</strong></li>
-                      <li>Solar export: <strong>{conversion.analysis.valueUnlock.forecastReadiness.rooftopSolarExportKwh} kWh</strong></li>
-                      <li>Aggregate peak: <strong>{conversion.analysis.valueUnlock.forecastReadiness.aggregatePeakKw} kW</strong></li>
-                    </ul>
+
+                    <div className="rounded-[5px] border border-line border-t-[3px] border-t-ink bg-paper p-4.5">
+                      <div className="font-mono text-[10.5px] tracking-wider uppercase text-ink-muted">Phase 3E · Feeder Forecast &amp; DSM</div>
+                      <div className="my-2 text-[21px] font-bold tracking-tight text-ink">
+                        {conversion.analysis.valueUnlock.forecastReadiness.behindMeterSolarSharePct}% Solar Share
+                      </div>
+                      <ul className="list-disc space-y-1 pl-4 text-[12.5px] text-ink-secondary">
+                        <li>Grid import: <strong>{conversion.analysis.valueUnlock.forecastReadiness.netImportKwh} kWh</strong></li>
+                        <li>Solar export: <strong>{conversion.analysis.valueUnlock.forecastReadiness.rooftopSolarExportKwh} kWh</strong></li>
+                        <li>Aggregate peak: <strong>{conversion.analysis.valueUnlock.forecastReadiness.aggregatePeakKw} kW</strong></li>
+                      </ul>
+                    </div>
                   </div>
-                </div>
+                </>
               )}
             </div>
           </section>
@@ -674,7 +923,7 @@ export default function AdapterConsole() {
 
               {!exchangeData ? (
                 <div className="rounded border border-dashed border-line-strong bg-paper-subtle px-5 py-10 text-center text-ink-muted">
-                  Select a counterparty above and click <strong>Send Scoped MeterDataRequest</strong> to simulate a consent-enforced exchange.
+                  Pick a counterparty above and click <strong>Send Scoped MeterDataRequest</strong> to simulate a consent-enforced IES exchange.
                 </div>
               ) : (
                 <>
@@ -724,11 +973,11 @@ export default function AdapterConsole() {
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-4.5 py-3.5">
               <div>
                 <div className="text-sm font-bold text-ink">Independent Verifier, Tamper Lab &amp; Conformance Certificate</div>
-                <div className="mt-0.5 text-xs text-ink-muted">Verifies W3C structure, did:web resolution, MeterData v0.6 OBIS semantics, and Ed25519 signature</div>
+                <div className="mt-0.5 text-xs text-ink-muted">Checks W3C structure, did:web resolution, MeterData v0.6 OBIS semantics, and Ed25519 signature</div>
               </div>
               <div className="flex flex-wrap gap-2">
                 <button className={btnDefault} onClick={exportCertificate} disabled={!authenticVc}>Export Certificate</button>
-                {tampered && <button className={btnDefault} onClick={handleRestore}>Restore Authentic VC</button>}
+                {tamperDiff && <button className={btnDefault} onClick={handleRestore}>Restore Authentic VC</button>}
                 <button className={btnDanger} onClick={handleTamper} disabled={!vcText}>Simulate Tamper (+0.001 kWh)</button>
                 <button className={btnEmerald} onClick={() => handleVerify()} disabled={!vcText}>Verify Credential</button>
               </div>
@@ -753,11 +1002,7 @@ export default function AdapterConsole() {
                             : 'border-line bg-paper-subtle'
                       }`}
                     >
-                      <div
-                        className={`font-mono text-[10.5px] font-bold tracking-wider ${
-                          ok === true ? 'text-emerald-grid' : ok === false ? 'text-crimson' : 'text-ink-muted'
-                        }`}
-                      >
+                      <div className={`font-mono text-[10.5px] font-bold tracking-wider ${ok === true ? 'text-emerald-grid' : ok === false ? 'text-crimson' : 'text-ink-muted'}`}>
                         {ok === true ? 'PASS' : ok === false ? 'FAIL' : 'PENDING'}
                       </div>
                       <div className="mt-0.5 text-[13px] font-semibold text-ink">{item.label}</div>
@@ -765,6 +1010,15 @@ export default function AdapterConsole() {
                   );
                 })}
               </div>
+
+              {tamperDiff && (
+                <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2 rounded-[5px] border border-crimson-line bg-crimson-bg px-3.5 py-2.5 font-mono text-xs text-crimson">
+                  <span>
+                    TAMPER DIFF ({tamperDiff.meter}, slot #0): <strong>{tamperDiff.before} kWh</strong> → <strong>{tamperDiff.after} kWh</strong> (+0.001 kWh)
+                  </span>
+                  <span>Ed25519 Proof: INVALIDATED</span>
+                </div>
+              )}
 
               {verification && (
                 <div
@@ -783,12 +1037,32 @@ export default function AdapterConsole() {
               )}
 
               <div className="mb-1.5 text-xs text-ink-muted">
-                Editable <span className="font-mono">MeterDataCredential v0.6</span> JSON (modify any digit and click Verify to test fraud detection):
+                Editable <span className="font-mono">MeterDataCredential v0.6</span> JSON (change any digit and click Verify):
               </div>
-              <textarea className={`${editorCls} min-h-[280px]`} spellCheck={false} value={vcText} onChange={(e) => setVcText(e.target.value)} />
+              <textarea className={`${editorCls} min-h-[260px]`} spellCheck={false} value={vcText} onChange={(e) => setVcText(e.target.value)} />
             </div>
           </section>
         )}
+
+        {/* Guided Stage Footer Navigation */}
+        <div className="mt-6 flex items-center justify-between border-t border-line pt-4">
+          {prevSec ? (
+            <button className={btnDefault} onClick={() => setActiveSection(prevSec.id)}>
+              ← {prevSec.num} {prevSec.label}
+            </button>
+          ) : (
+            <span />
+          )}
+          {nextSec ? (
+            <button className={btnPrimary} onClick={() => setActiveSection(nextSec.id)}>
+              Next: {nextSec.num} {nextSec.label} →
+            </button>
+          ) : (
+            <button className={btnEmerald} onClick={exportCertificate} disabled={!authenticVc}>
+              Finish &amp; Export Certificate
+            </button>
+          )}
+        </div>
       </main>
 
       {/* Live did.json Modal */}
