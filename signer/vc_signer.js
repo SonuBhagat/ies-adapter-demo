@@ -3,9 +3,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { validateMeterData } = require('../validator/validate_meterdata');
 
+const os = require('node:os');
 const KEY_DIR = path.join(__dirname, 'keys');
 const PRIV_PATH = path.join(KEY_DIR, 'ed25519_private.pem');
 const PUB_PATH = path.join(KEY_DIR, 'ed25519_public.pem');
+
+let cachedKeypair = null;
 
 /**
  * Deterministic JSON canonicalization (sorted keys recursively) so signatures
@@ -19,17 +22,51 @@ function canonicalize(value) {
 }
 
 function ensureKeypair() {
-  fs.mkdirSync(KEY_DIR, { recursive: true });
-  if (fs.existsSync(PRIV_PATH) && fs.existsSync(PUB_PATH)) {
-    return {
-      privateKey: crypto.createPrivateKey(fs.readFileSync(PRIV_PATH, 'utf8')),
-      publicKey: crypto.createPublicKey(fs.readFileSync(PUB_PATH, 'utf8'))
-    };
+  if (cachedKeypair) return cachedKeypair;
+
+  // 1. Optional stable key from environment variable (ideal for Vercel production)
+  if (process.env.IES_ED25519_PRIVATE_KEY) {
+    const privateKey = crypto.createPrivateKey(process.env.IES_ED25519_PRIVATE_KEY.replace(/\\n/g, '\n'));
+    const publicKey = crypto.createPublicKey(privateKey);
+    cachedKeypair = { privateKey, publicKey };
+    return cachedKeypair;
   }
+
+  // 2. Local persisted keypair (or /tmp on serverless read-only filesystems like Vercel)
+  const tmpDir = path.join(os.tmpdir(), 'ies-adapter-keys');
+  const candidates = [
+    { dir: KEY_DIR, priv: PRIV_PATH, pub: PUB_PATH },
+    { dir: tmpDir, priv: path.join(tmpDir, 'ed25519_private.pem'), pub: path.join(tmpDir, 'ed25519_public.pem') }
+  ];
+
+  for (const loc of candidates) {
+    try {
+      if (fs.existsSync(loc.priv) && fs.existsSync(loc.pub)) {
+        cachedKeypair = {
+          privateKey: crypto.createPrivateKey(fs.readFileSync(loc.priv, 'utf8')),
+          publicKey: crypto.createPublicKey(fs.readFileSync(loc.pub, 'utf8'))
+        };
+        return cachedKeypair;
+      }
+    } catch {
+      // ignore read errors
+    }
+  }
+
   const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519');
-  fs.writeFileSync(PRIV_PATH, privateKey.export({ type: 'pkcs8', format: 'pem' }), 'utf8');
-  fs.writeFileSync(PUB_PATH, publicKey.export({ type: 'spki', format: 'pem' }), 'utf8');
-  return { privateKey, publicKey };
+  for (const loc of candidates) {
+    try {
+      fs.mkdirSync(loc.dir, { recursive: true });
+      fs.writeFileSync(loc.priv, privateKey.export({ type: 'pkcs8', format: 'pem' }), 'utf8');
+      fs.writeFileSync(loc.pub, publicKey.export({ type: 'spki', format: 'pem' }), 'utf8');
+      break;
+    } catch {
+      // Fall through to /tmp or pure in-memory on read-only FS
+    }
+  }
+
+  cachedKeypair = { privateKey, publicKey };
+  return cachedKeypair;
 }
 
 function getDidDocument(issuerDid = 'did:web:ies-adapter.example') {

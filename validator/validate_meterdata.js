@@ -1,9 +1,4 @@
-const fs = require('node:fs');
-const path = require('node:path');
-
-const REPO_IES_CODES_PATH = path.resolve(__dirname, '..', '..', 'ies-accelerator', 'schemas', 'MeterData', 'v0.6', 'IES codes.json');
-const BUNDLED_IES_CODES_PATH = path.join(__dirname, 'ies_codes.json');
-const CWD_PARENT_IES_CODES_PATH = path.resolve(process.cwd(), '..', 'validator', 'ies_codes.json');
+const bundledIesCodes = require('./ies_codes.json');
 
 let cachedObisMap = null;
 
@@ -12,14 +7,9 @@ function loadObisMapping() {
   const byObis = new Map();
   const byLabel = new Map();
 
-  const codesPath = [REPO_IES_CODES_PATH, BUNDLED_IES_CODES_PATH, CWD_PARENT_IES_CODES_PATH].find((p) => fs.existsSync(p)) || null;
-
-  if (codesPath) {
-    const raw = JSON.parse(fs.readFileSync(codesPath, 'utf8'));
-    for (const entry of raw.codes || []) {
-      byObis.set(entry.obis, entry);
-      if (entry.shortLabel) byLabel.set(entry.shortLabel, entry);
-    }
+  for (const entry of bundledIesCodes.codes || []) {
+    byObis.set(entry.obis, entry);
+    if (entry.shortLabel) byLabel.set(entry.shortLabel, entry);
   }
   cachedObisMap = { byObis, byLabel, loadedFromRepo: byObis.size > 0, count: byObis.size };
   return cachedObisMap;
